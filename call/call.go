@@ -15,6 +15,7 @@ import (
 var (
 	ErrDuplicateCall = errors.New("call: duplicate call id")
 	ErrUnknownParent = errors.New("call: unknown parent")
+	ErrParentFinal   = errors.New("call: parent already final")
 	ErrHalfClosed    = errors.New("call: send side half-closed")
 	ErrFinal         = errors.New("call: already final")
 	ErrRemoteClosed  = errors.New("call: remote send side half-closed")
@@ -79,7 +80,7 @@ func New(options Options) (*Call, error) {
 		id: options.ID, parent: options.Parent, state: StateOpen, clock: options.Clock,
 		budget: options.Budget, final: completion.NewArbiter(),
 		headerBuild: metadata.NewBuilder(options.MetadataLimit), headerReady: make(chan struct{}),
-		recvWake: make(chan struct{}, 1), tree: options.Tree,
+		recvWake: make(chan struct{}), tree: options.Tree,
 	}
 	if options.Tree != nil {
 		node, err := options.Tree.Attach(c, options.Parent)
@@ -90,7 +91,7 @@ func New(options Options) (*Call, error) {
 	}
 	if options.Budget.HasDeadline() {
 		c.controller = deadline.NewController(options.Clock, options.Budget, func(time.Time) {
-			c.commit(protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "deadline exceeded"), metadata.Empty(), completion.CauseDeadline)
+			c.onDeadline()
 		})
 	}
 	return c, nil
@@ -259,16 +260,55 @@ func (c *Call) Complete(status protocol.Status, trailer metadata.Bag) (completio
 }
 
 func (c *Call) Cancel(message string) {
-	_, _, _ = c.commit(protocol.ErrorStatus(protocol.CodeCanceled, message), metadata.Empty(), completion.CauseLocalCancel)
-	if c.tree != nil {
-		for _, child := range c.tree.Descendants(c.id) {
-			child.CancelFromParent(protocol.ErrorStatus(protocol.CodeCanceled, "ancestor canceled"))
-		}
-	}
+	c.settleSubtree(
+		protocol.ErrorStatus(protocol.CodeCanceled, message),
+		completion.CauseLocalCancel,
+		protocol.ErrorStatus(protocol.CodeCanceled, "ancestor canceled"),
+		(*Call).CancelFromParent,
+	)
 }
 
 func (c *Call) CancelFromParent(status protocol.Status) {
 	_, _, _ = c.commit(status, metadata.Empty(), completion.CauseParentCancel)
+}
+
+// onDeadline commits this call's own deadline fact and pushes the deadline
+// down to every still-active descendant. A descendant that already reached a
+// final state keeps that fact: commit is first-writer-wins via the arbiter.
+func (c *Call) onDeadline() {
+	c.settleSubtree(
+		protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "deadline exceeded"),
+		completion.CauseDeadline,
+		protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "ancestor deadline exceeded"),
+		(*Call).DeadlineFromParent,
+	)
+}
+
+func (c *Call) DeadlineFromParent(status protocol.Status) {
+	_, _, _ = c.commit(status, metadata.Empty(), completion.CauseDeadline)
+}
+
+// settleSubtree terminates this call and its whole subtree. It first performs
+// the terminal marking and subtree snapshot in a single tree critical section,
+// so a concurrent Attach can neither insert a descendant that escapes
+// propagation nor land under an already-terminal parent. The actual arbiter
+// commits then run outside the tree lock; each arbiter keeps an
+// already-committed fact, so committed terminals are preserved.
+func (c *Call) settleSubtree(selfStatus protocol.Status, selfCause completion.Cause, childStatus protocol.Status, childFn func(*Call, protocol.Status)) {
+	// Atomically mark and snapshot. Without a tree there are no descendants to
+	// coordinate, so the call settles itself directly.
+	if c.tree == nil {
+		_, _, _ = c.commit(selfStatus, metadata.Empty(), selfCause)
+		return
+	}
+	members := c.tree.MarkTerminalAndSubtree(c.id)
+	_, _, _ = c.commit(selfStatus, metadata.Empty(), selfCause)
+	for _, child := range members {
+		if child == c {
+			continue
+		}
+		childFn(child, childStatus)
+	}
 }
 
 func (c *Call) commit(status protocol.Status, trailer metadata.Bag, cause completion.Cause) (completion.Final, bool, error) {
@@ -278,6 +318,12 @@ func (c *Call) commit(status protocol.Status, trailer metadata.Bag, cause comple
 	final, won, err := c.final.TryCommit(status, trailer, cause, c.clock.Now())
 	if err != nil || !won {
 		return final, won, err
+	}
+	// Publish terminality on the tree before this call is observable as final.
+	// MarkTerminal takes the tree lock (never c.mu), so it cannot deadlock
+	// against Attach, which only takes c.mu after releasing the tree lock.
+	if c.tree != nil {
+		c.tree.MarkTerminal(c.id)
 	}
 	c.mu.Lock()
 	c.state = StateFinal
@@ -313,8 +359,10 @@ func (c *Call) recordLocked(kind EventKind, size int) {
 }
 
 func (c *Call) signalRecvLocked() {
-	select {
-	case c.recvWake <- struct{}{}:
-	default:
+	if c.recvWake == nil {
+		c.recvWake = make(chan struct{})
+		return
 	}
+	close(c.recvWake)
+	c.recvWake = make(chan struct{})
 }

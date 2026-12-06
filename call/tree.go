@@ -20,6 +20,10 @@ type Node struct {
 	Gen      uint64
 	call     *Call
 	children map[protocol.CallID]*Node
+	// terminal is guarded by Tree.mu. It is set the moment a call begins
+	// committing a final fact, so that admitting a new child can be rejected
+	// atomically with the parent reaching its terminal state.
+	terminal bool
 }
 
 func NewTree() *Tree { return &Tree{nodes: make(map[protocol.CallID]*Node)} }
@@ -36,6 +40,12 @@ func (t *Tree) Attach(c *Call, parent protocol.CallID) (*Node, error) {
 		if parentNode == nil {
 			return nil, ErrUnknownParent
 		}
+		// A terminal ancestor can no longer admit children. The check and the
+		// insertion below both run under the write lock, and MarkTerminal uses
+		// the same lock, so a parent cannot turn terminal in between.
+		if parentNode.terminal {
+			return nil, ErrParentFinal
+		}
 	}
 	t.nextGen++
 	node := &Node{ID: c.ID(), ParentID: parent, Gen: t.nextGen, call: c, children: make(map[protocol.CallID]*Node)}
@@ -44,6 +54,63 @@ func (t *Tree) Attach(c *Call, parent protocol.CallID) (*Node, error) {
 		parentNode.children[node.ID] = node
 	}
 	return node, nil
+}
+
+// MarkTerminal records that the call id has begun reaching a final state,
+// atomically with respect to Attach. It is idempotent and reports whether this
+// call marked the node terminal for the first time. A call without a tree (or
+// an already-detached node) is treated as terminal so its commit still runs.
+func (t *Tree) MarkTerminal(id protocol.CallID) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	node := t.nodes[id]
+	if node == nil {
+		return true
+	}
+	if node.terminal {
+		return false
+	}
+	node.terminal = true
+	return true
+}
+
+// MarkTerminalAndSubtree atomically marks id terminal and snapshots every call
+// in its subtree (including id itself). Because this runs under the write lock,
+// Attach cannot interleave: no child can be inserted after the snapshot is taken,
+// so ancestor-driven deadline/cancel propagation cannot miss a newly attached
+// descendant.
+func (t *Tree) MarkTerminalAndSubtree(id protocol.CallID) []*Call {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	root := t.nodes[id]
+	if root == nil {
+		return nil
+	}
+	root.terminal = true
+	var calls []*Call
+	var walk func(*Node)
+	walk = func(n *Node) {
+		n.terminal = true
+		calls = append(calls, n.call)
+		ids := make([]string, 0, len(n.children))
+		for childID := range n.children {
+			ids = append(ids, string(childID))
+		}
+		sort.Strings(ids)
+		for _, childID := range ids {
+			walk(n.children[protocol.CallID(childID)])
+		}
+	}
+	walk(root)
+	return calls
+}
+
+// IsTerminal reports whether the node for id is recorded as terminal.
+func (t *Tree) IsTerminal(id protocol.CallID) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	node := t.nodes[id]
+	return node != nil && node.terminal
 }
 
 func (t *Tree) Detach(id protocol.CallID) {
@@ -89,13 +156,9 @@ func (t *Tree) Descendants(id protocol.CallID) []*Call {
 }
 
 func (t *Tree) CancelSubtree(id protocol.CallID, status protocol.Status) int {
-	t.mu.RLock()
-	root := t.nodes[id]
-	t.mu.RUnlock()
-	if root == nil {
-		return 0
-	}
-	calls := append([]*Call{root.call}, t.Descendants(id)...)
+	// Reuse the atomic mark+snapshot so a concurrent Attach cannot insert a
+	// descendant that escapes cancellation.
+	calls := t.MarkTerminalAndSubtree(id)
 	for _, c := range calls {
 		c.CancelFromParent(status)
 	}
