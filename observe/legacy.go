@@ -5,10 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"time"
 
 	"framescope/protocol"
 )
+
+// LegacyCodeDetail is the Status.Details key under which the original v1
+// status code spelling is retained when it is outside the known vocabulary.
+// Migration must never erase an unknown status by silently mapping it to a
+// familiar code.
+const LegacyCodeDetail = "framescope.io/legacy-code"
 
 type legacyV1 struct {
 	Call   string            `json:"call"`
@@ -61,7 +69,7 @@ func DecodeLegacyV1(r io.Reader) ([]Event, error) {
 			Labels: record.Tags, Bytes: record.Bytes,
 		}
 		if record.Code != "" {
-			event.Status = protocol.Status{Code: parseCode(record.Code), Message: record.Text}
+			event.Status = DecodeLegacyStatus(record.Code, record.Text)
 		}
 		out = append(out, event)
 	}
@@ -78,6 +86,36 @@ func parseCode(text string) protocol.Code {
 		}
 	}
 	return protocol.CodeInternal
+}
+
+// DecodeLegacyStatus converts a v1 code/text pair into a v2 Status without
+// losing information:
+//   - known symbolic codes map to their protocol.Code;
+//   - numeric codes map to the matching protocol.Code;
+//   - any other spelling becomes protocol.CodeUnknown and the original text
+//     is preserved in Status.Details[LegacyCodeDetail].
+func DecodeLegacyStatus(code, text string) protocol.Status {
+	raw := strings.TrimSpace(code)
+	if c, ok := fs09KnownLegacyCode(raw); ok {
+		return protocol.Status{Code: c, Message: text}
+	}
+	if n, err := strconv.ParseUint(raw, 10, 16); err == nil {
+		return protocol.Status{Code: protocol.Code(n), Message: text, Details: fs09LegacyCodeDetails(raw)}
+	}
+	return protocol.Status{Code: protocol.CodeUnknown, Message: text, Details: fs09LegacyCodeDetails(raw)}
+}
+
+func fs09KnownLegacyCode(text string) (protocol.Code, bool) {
+	for _, code := range []protocol.Code{protocol.CodeOK, protocol.CodeCanceled, protocol.CodeDeadlineExceeded, protocol.CodeInvalidArgument, protocol.CodeUnavailable, protocol.CodeInternal, protocol.CodePartial} {
+		if code.String() == text {
+			return code, true
+		}
+	}
+	return 0, false
+}
+
+func fs09LegacyCodeDetails(raw string) map[string]string {
+	return map[string]string{LegacyCodeDetail: raw}
 }
 
 func EncodeV2(w io.Writer, events []Event) error {

@@ -14,6 +14,11 @@ const (
 	CodePartial
 )
 
+// CodeUnknown marks a status code whose spelling is not part of the known
+// vocabulary (for example a code carried by a v1 log). The original spelling
+// is preserved alongside the status, typically in Status.Details.
+const CodeUnknown Code = 0xFFFF
+
 func (c Code) String() string {
 	switch c {
 	case CodeOK:
@@ -30,6 +35,8 @@ func (c Code) String() string {
 		return "INTERNAL"
 	case CodePartial:
 		return "PARTIAL"
+	case CodeUnknown:
+		return "UNKNOWN"
 	default:
 		return "UNKNOWN"
 	}
