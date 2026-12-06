@@ -21,6 +21,14 @@ const (
 	KindFinal      Kind = "final"
 	KindChildOpen  Kind = "child-open"
 	KindChildFinal Kind = "child-final"
+
+	// Send-side verdicts. Blocked is emitted once per Send that has to wait for
+	// quota; Accepted/Rejected carry the outcome. QuotaReleased is emitted on
+	// the sender when the peer actually reads a previously accepted message.
+	KindSendBlocked   Kind = "send-blocked"
+	KindSendAccepted  Kind = "send-accepted"
+	KindSendRejected  Kind = "send-rejected"
+	KindQuotaReleased Kind = "quota-released"
 )
 
 type Event struct {
@@ -33,6 +41,15 @@ type Event struct {
 	Status   protocol.Status   `json:"status,omitempty"`
 	Labels   map[string]string `json:"labels,omitempty"`
 	Bytes    int               `json:"bytes,omitempty"`
+
+	// Quota snapshot. QuotaLimit is the direction's configured limit (0 =
+	// unlimited). Outstanding counts accepted messages the peer has not read.
+	// Quota is the remaining send slots, or -1 when unlimited. These fields
+	// make a blocking or rejection decision explainable from the log alone.
+	QuotaLimit  int    `json:"quota_limit"`
+	Outstanding int    `json:"outstanding"`
+	Quota       int    `json:"quota"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 func (e Event) Clone() Event {

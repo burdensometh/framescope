@@ -16,6 +16,17 @@ type CallSnapshot struct {
 	Final        protocol.Status `json:"final,omitempty"`
 	FinalCause   string          `json:"final_cause,omitempty"`
 	LastSequence uint64          `json:"last_sequence"`
+
+	// Send-side accounting reconstructed from the event stream.
+	SendQuotaLimit int    `json:"send_quota_limit"`
+	SendAccepted   int    `json:"send_accepted"`
+	SendRejected   int    `json:"send_rejected"`
+	SendBlocked    int    `json:"send_blocked"`
+	QuotaReleased  int    `json:"quota_released"`
+	Outstanding    int    `json:"outstanding"`
+	QuotaAvailable int    `json:"quota_available"`
+	LastSendReason string `json:"last_send_reason,omitempty"`
+	LastSend       Kind   `json:"last_send,omitempty"`
 }
 
 func BuildSnapshot(events []Event) map[protocol.CallID]CallSnapshot {
@@ -45,6 +56,18 @@ func BuildSnapshot(events []Event) map[protocol.CallID]CallSnapshot {
 			snap.MessageBytes += event.Bytes
 		case KindHalfClose:
 			snap.HalfClosed = true
+		case KindSendBlocked:
+			snap.SendBlocked++
+			snap.observeSend(event)
+		case KindSendAccepted:
+			snap.SendAccepted++
+			snap.observeSend(event)
+		case KindSendRejected:
+			snap.SendRejected++
+			snap.observeSend(event)
+		case KindQuotaReleased:
+			snap.QuotaReleased++
+			snap.observeSend(event)
 		case KindFinal:
 			snap.Final = event.Status.Clone()
 			snap.FinalCause = event.Labels["cause"]
@@ -52,4 +75,15 @@ func BuildSnapshot(events []Event) map[protocol.CallID]CallSnapshot {
 		out[event.Call] = snap
 	}
 	return out
+}
+
+// observeSend folds a send-side event into the snapshot. The event's quota
+// fields are authoritative for the moment they were recorded; the counters
+// make the sequence of block/accept/reject/release decisions readable.
+func (s *CallSnapshot) observeSend(event Event) {
+	s.SendQuotaLimit = event.QuotaLimit
+	s.Outstanding = event.Outstanding
+	s.QuotaAvailable = event.Quota
+	s.LastSend = event.Kind
+	s.LastSendReason = event.Reason
 }
