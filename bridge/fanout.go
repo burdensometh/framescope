@@ -21,6 +21,11 @@ type Request struct {
 	Metadata    metadata.Bag
 	Timeout     time.Duration
 	MinimumWork time.Duration
+	// HedgeDelay, when positive and a request is started through Fanout.Start,
+	// enables a single budget-constrained backup attempt after this grace
+	// period. The dedicated Hedger/Fanout.Hedge entry points use
+	// HedgePolicy.Delay instead.
+	HedgeDelay time.Duration
 }
 
 type Invoker interface {
@@ -89,8 +94,15 @@ func (f *Fanout) Start(request Request) (<-chan Receipt, error) {
 	f.inflight[key] = cancel
 	out := make(chan Receipt, 1)
 	f.mu.Unlock()
+	invoker := f.invoker
+	if request.HedgeDelay > 0 {
+		// The Start channel carries exactly the one committed business
+		// receipt; the hedge orchestrator owns winner selection and
+		// cancellation of the losing attempt.
+		invoker = HedgedInvoker{Clock: f.clock, Delay: request.HedgeDelay, Base: f.invoker}
+	}
 	go func() {
-		receipt := f.invoker.Invoke(ctx, request, budget)
+		receipt := invoker.Invoke(ctx, request, budget)
 		f.mu.Lock()
 		delete(f.inflight, key)
 		f.mu.Unlock()

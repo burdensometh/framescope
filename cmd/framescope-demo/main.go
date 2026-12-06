@@ -22,7 +22,7 @@ type output struct {
 func main() {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
-	for _, result := range []output{streamFlow(), deadlineFlow(), halfCloseFlow(), fanoutFlow()} {
+	for _, result := range []output{streamFlow(), deadlineFlow(), halfCloseFlow(), fanoutFlow(), hedgeFlow()} {
 		if err := enc.Encode(result); err != nil {
 			panic(err)
 		}
@@ -78,6 +78,38 @@ func fanoutFlow() output {
 	fanout := bridge.NewFanout(deadline.RealClock{}, deadline.Budget{Deadline: now.Add(time.Minute), StartBy: now.Add(time.Minute)}, time.Second, invoker)
 	result := fanout.RunAll([]bridge.Request{{Branch: "fast", Payload: []byte("value")}, {Branch: "slow", Payload: []byte("ignored")}})
 	return output{Flow: "partial-receipt-merge", Result: map[string]any{"status": result.Status.Code.String(), "successful_value": string(result.Values["fast"]), "receipts": len(result.Receipts), "failures": result.Status.Details}}
+}
+
+func hedgeFlow() output {
+	now := time.Now()
+	invoker := bridge.InvokerFunc(func(ctx context.Context, request bridge.Request, _ deadline.Budget) bridge.Receipt {
+		started := time.Now()
+		if request.Attempt == bridge.HedgePrimaryAttempt {
+			// The primary is deliberately slow; cancellation after the backup
+			// wins surfaces as an explainable CANCELED receipt.
+			select {
+			case <-time.After(250 * time.Millisecond):
+				return bridge.Receipt{Branch: request.Branch, Attempt: request.Attempt, Started: started, Finished: time.Now(), Value: []byte("primary-slow"), Status: protocol.OK(), Header: metadata.Empty(), Trailer: metadata.Empty(), Committed: true}
+			case <-ctx.Done():
+				return bridge.Receipt{Branch: request.Branch, Attempt: request.Attempt, Started: started, Finished: time.Now(), Status: protocol.ErrorStatus(protocol.CodeCanceled, ctx.Err().Error()), Header: metadata.Empty(), Trailer: metadata.Empty()}
+			}
+		}
+		return bridge.Receipt{Branch: request.Branch, Attempt: request.Attempt, Started: started, Finished: time.Now(), Value: []byte("hedge-fast"), Status: protocol.OK(), Header: metadata.Empty(), Trailer: metadata.Empty(), Committed: true}
+	})
+	hedger := bridge.NewHedger(deadline.RealClock{}, deadline.Budget{Deadline: now.Add(5 * time.Second)}, 200*time.Millisecond, invoker, bridge.HedgePolicy{Delay: 60 * time.Millisecond})
+	outcome := hedger.HedgeOutcome(context.Background(), bridge.Request{Branch: "latency-critical", MinimumWork: 10 * time.Millisecond})
+	receipts := make([]map[string]any, 0, len(outcome.Receipts))
+	for _, receipt := range outcome.Receipts {
+		receipts = append(receipts, map[string]any{"attempt": int(receipt.Attempt), "code": receipt.Status.Code.String(), "message": receipt.Status.Message, "committed": receipt.Committed})
+	}
+	return output{Flow: "budget-constrained-hedge", Result: map[string]any{
+		"status":         outcome.Status.Code.String(),
+		"committed":      outcome.Committed,
+		"winner_attempt": int(outcome.Winner.Attempt),
+		"winner_value":   string(outcome.Value()),
+		"hedge_state":    outcome.Hedge.String(),
+		"receipts":       receipts,
+	}}
 }
 
 func must(err error) {
