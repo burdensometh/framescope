@@ -49,16 +49,11 @@ type Final struct {
 	Sequence  uint64
 }
 
+// Clone returns an independent Final. The trailer is an immutable Bag and is
+// shared rather than rebuilt: its bytes can never change, so every clone sees
+// the same frozen data without paying for a deep copy.
 func (f Final) Clone() Final {
-	return Final{Status: f.Status.Clone(), Trailer: cloneBag(f.Trailer), Cause: f.Cause, Committed: f.Committed, Sequence: f.Sequence}
-}
-
-func cloneBag(in metadata.Bag) metadata.Bag {
-	b := metadata.NewBuilder(in.Size() + 1)
-	for _, entry := range in.Entries() {
-		_ = b.Add(entry.Key, entry.Value)
-	}
-	return b.Seal()
+	return Final{Status: f.Status.Clone(), Trailer: f.Trailer, Cause: f.Cause, Committed: f.Committed, Sequence: f.Sequence}
 }
 
 // Arbiter commits the first valid final fact. A later deadline or cancellation
@@ -90,7 +85,7 @@ func (a *Arbiter) TryCommit(status protocol.Status, trailer metadata.Bag, cause 
 		return final, false, nil
 	}
 	a.nextSeq++
-	final := Final{Status: status.Clone(), Trailer: cloneBag(trailer), Cause: cause, Committed: at, Sequence: a.nextSeq}
+	final := Final{Status: status.Clone(), Trailer: trailer, Cause: cause, Committed: at, Sequence: a.nextSeq}
 	a.final = final
 	a.set = true
 	watchers := make([]func(Final), 0, len(a.watchers))

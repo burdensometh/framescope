@@ -22,21 +22,14 @@ type Receipt struct {
 
 func (r Receipt) Success() bool { return r.Status.Success() }
 
+// Clone returns a receipt whose mutable fields are independent. Header and
+// Trailer are immutable Bags, so they are shared: their payload bytes can never
+// change and copying them would only inflate the fan-out memory peak.
 func (r Receipt) Clone() Receipt {
 	out := r
 	out.Value = append([]byte(nil), r.Value...)
 	out.Status = r.Status.Clone()
-	out.Header = cloneBag(r.Header)
-	out.Trailer = cloneBag(r.Trailer)
 	return out
-}
-
-func cloneBag(in metadata.Bag) metadata.Bag {
-	b := metadata.NewBuilder(in.Size() + 1)
-	for _, entry := range in.Entries() {
-		_ = b.Add(entry.Key, entry.Value)
-	}
-	return b.Seal()
 }
 
 type Result struct {

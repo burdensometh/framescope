@@ -54,28 +54,32 @@ func (p Policy) Apply(incoming Bag, local Bag) Bag {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	// Source Bags are immutable, so their values can be appended without
+	// copying bytes; the builder only enforces its size limit on the shared
+	// payloads. Errors match the previous code, which ignored per-value Add
+	// errors (limit violations simply stop contributing further values).
 	for _, key := range keys {
 		switch p.ActionFor(key) {
 		case Drop:
 			continue
 		case Replace:
-			for _, value := range local.Get(key) {
-				_ = b.Add(key, value.Bytes)
+			for _, value := range local.peek(key) {
+				_ = b.addShared(key, value)
 			}
 		case Append:
-			for _, value := range incoming.Get(key) {
-				_ = b.Add(key, value.Bytes)
+			for _, value := range incoming.peek(key) {
+				_ = b.addShared(key, value)
 			}
-			for _, value := range local.Get(key) {
-				_ = b.Add(key, value.Bytes)
+			for _, value := range local.peek(key) {
+				_ = b.addShared(key, value)
 			}
 		case Forward:
-			values := incoming.Get(key)
+			values := incoming.peek(key)
 			if len(values) == 0 {
-				values = local.Get(key)
+				values = local.peek(key)
 			}
 			for _, value := range values {
-				_ = b.Add(key, value.Bytes)
+				_ = b.addShared(key, value)
 			}
 		}
 	}

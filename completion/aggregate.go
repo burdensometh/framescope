@@ -34,13 +34,11 @@ func Aggregate(branches []BranchFinal) Final {
 		}
 		trailerInputs = append(trailerInputs, metadata.SourceBag{Source: branch.Branch, Bag: branch.Final.Trailer})
 	}
-	merged := metadata.MergeStable(trailerInputs)
 	b := metadata.NewBuilder(256 << 10)
-	for _, key := range merged.Keys() {
-		for _, value := range merged.Values[key] {
-			_ = b.Add(key, value.Value.Bytes)
-		}
-	}
+	// Copy-free fold: branch trailers are immutable Bags, so the merged
+	// payloads are shared until Seal transfers them to the result Bag. Limit
+	// errors are ignored just as the previous per-value Add errors were.
+	_ = metadata.MergeBagsInto(b, trailerInputs)
 	status := protocol.OK()
 	if failed > 0 && succeeded > 0 {
 		status = protocol.Status{Code: protocol.CodePartial, Message: fmt.Sprintf("%d succeeded, %d failed", succeeded, failed), Details: details}
