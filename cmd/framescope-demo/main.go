@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"framescope/deadline"
 	"framescope/metadata"
 	"framescope/protocol"
+	"framescope/resume"
 )
 
 type output struct {
@@ -22,7 +24,7 @@ type output struct {
 func main() {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
-	for _, result := range []output{streamFlow(), deadlineFlow(), halfCloseFlow(), fanoutFlow()} {
+	for _, result := range []output{streamFlow(), deadlineFlow(), halfCloseFlow(), fanoutFlow(), resumeFlow()} {
 		if err := enc.Encode(result); err != nil {
 			panic(err)
 		}
@@ -83,5 +85,74 @@ func fanoutFlow() output {
 func must(err error) {
 	if err != nil {
 		panic(fmt.Sprintf("demo: %v", err))
+	}
+}
+
+// resumeFlow shows one logical call surviving a severed connection: the
+// acknowledged first message is not replayed, while messages buffered during
+// the outage and the final frame resume in order on a new generation.
+func resumeFlow() output {
+	net := resume.NewMemNetwork()
+	a, b := net.Pipe()
+	client, err := resume.NewSession(resume.Config{Call: "resume-call", Outbound: protocol.ClientToServer, ResumeSupported: true})
+	must(err)
+	server, err := resume.NewSession(resume.Config{Call: "resume-call", Outbound: protocol.ServerToClient, ResumeSupported: true})
+	must(err)
+	must(client.Open(a))
+	must(server.Open(b))
+	waitFor(func() bool { return client.Opened() })
+	waitFor(func() bool { return server.Opened() })
+	must(client.Send(protocol.Frame{Kind: protocol.FrameMessage, Payload: []byte("m1")}))
+	first, err := server.Recv()
+	must(err)
+
+	net.Break()
+	client.Break()
+	server.Break()
+	for _, payload := range []string{"m2", "m3"} {
+		if err := client.Send(protocol.Frame{Kind: protocol.FrameMessage, Payload: []byte(payload)}); !errors.Is(err, resume.ErrTransportBroken) {
+			must(err)
+		}
+	}
+	if err := client.CommitFinal(protocol.OK(), nil); !errors.Is(err, resume.ErrTransportBroken) {
+		must(err)
+	}
+
+	a2, b2 := net.Reconnect()
+	done := make(chan error, 1)
+	go func() { done <- client.Resume(a2) }()
+	must(server.Resume(b2))
+	must(<-done)
+
+	var replayed []string
+	var finalCode string
+	for {
+		frame, err := server.Recv()
+		if err != nil {
+			must(err)
+		}
+		if frame.Kind == protocol.FrameFinal {
+			finalCode = frame.Status.Code.String()
+			break
+		}
+		replayed = append(replayed, string(frame.Payload))
+	}
+	return output{Flow: "resumable-stream-reconnect", Result: map[string]any{
+		"call_id":            client.ID(),
+		"generation":         client.Generation(),
+		"first_message":      string(first.Payload),
+		"replayed_messages":  replayed,
+		"final_status":       finalCode,
+		"deadline_restarted": false,
+	}}
+}
+
+func waitFor(cond func() bool) {
+	deadlineAt := time.Now().Add(time.Second)
+	for !cond() && time.Now().Before(deadlineAt) {
+		time.Sleep(time.Millisecond)
+	}
+	if !cond() {
+		panic("demo: handshake timeout")
 	}
 }

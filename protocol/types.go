@@ -46,6 +46,12 @@ const (
 	FrameCancel
 	FrameTrailer
 	FrameFinal
+	// FrameAck is a transport-control frame carrying a cumulative delivery
+	// position. It never enters a direction's data sequence space.
+	FrameAck
+	// FrameResume re-binds a logical call to a replacement connection
+	// generation and exchanges per-direction delivery positions.
+	FrameResume
 )
 
 func (k FrameKind) String() string {
@@ -64,6 +70,10 @@ func (k FrameKind) String() string {
 		return "trailer"
 	case FrameFinal:
 		return "final"
+	case FrameAck:
+		return "ack"
+	case FrameResume:
+		return "resume"
 	default:
 		return "unknown"
 	}
@@ -114,7 +124,7 @@ func (f Frame) Validate() error {
 	if !f.Direction.Valid() {
 		return fmt.Errorf("%w: direction", ErrInvalidFrame)
 	}
-	if f.Kind < FrameOpen || f.Kind > FrameFinal {
+	if f.Kind < FrameOpen || f.Kind > FrameResume {
 		return fmt.Errorf("%w: kind", ErrInvalidFrame)
 	}
 	if f.Kind == FrameMessage && len(f.Payload) == 0 {
