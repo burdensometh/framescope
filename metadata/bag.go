@@ -143,6 +143,26 @@ func (b *Builder) Add(key string, value []byte) error {
 	return nil
 }
 
+// AddValue inserts a pre-classified value without re-deriving the Binary flag.
+// Binary bytes are copied verbatim; no textual or base64 conversion occurs.
+func (b *Builder) AddValue(key string, value Value) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sealed {
+		return ErrSealed
+	}
+	key = normalize(key)
+	if err := validate(key, value.Bytes); err != nil {
+		return err
+	}
+	if b.size+len(key)+len(value.Bytes) > b.maxSize {
+		return ErrLimit
+	}
+	b.values[key] = append(b.values[key], value.Clone())
+	b.size += len(key) + len(value.Bytes)
+	return nil
+}
+
 func (b *Builder) Set(key string, values ...[]byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

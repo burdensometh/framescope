@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -75,5 +76,37 @@ func BenchmarkAggregateReceipts(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = Aggregate(receipts)
+	}
+}
+
+func TestAggregateAttributesTrailerFailure(t *testing.T) {
+	failedTrailer := metadata.NewBuilder(1024)
+	_ = failedTrailer.Add("retry-after", []byte("10"))
+	_ = failedTrailer.Add("trace-bin", []byte{0x00, 0xff})
+	okTrailer := metadata.NewBuilder(1024)
+	_ = okTrailer.Add("retry-after", []byte("1"))
+	receipts := []Receipt{
+		{Branch: "z", Status: protocol.ErrorStatus(protocol.CodeUnavailable, "down"), Header: metadata.Empty(), Trailer: failedTrailer.Seal()},
+		{Branch: "a", Status: protocol.OK(), Value: []byte("value"), Header: metadata.Empty(), Trailer: okTrailer.Seal()},
+	}
+	result := Aggregate(receipts)
+
+	// A successful branch wins single-value selection over a failed one.
+	value, ok, err := result.Trailer.Select("retry-after", metadata.SelectionPolicy{})
+	if err != nil || !ok || string(value.Bytes) != "1" {
+		t.Fatalf("select=%q ok=%v err=%v", value.Bytes, ok, err)
+	}
+	// The failed branch remains in the audit trail with its status.
+	failed := result.Trailer.FailedSources()
+	if len(failed) != 1 || failed[0].Source != "z" || failed[0].Values != 2 {
+		t.Fatalf("failed sources=%#v", failed)
+	}
+	if failed[0].Status.Code != protocol.CodeUnavailable {
+		t.Fatalf("failed status lost: %#v", failed[0])
+	}
+	// Binary trailer values survive the merge untouched.
+	binary, ok, err := result.Trailer.Select("trace-bin", metadata.SelectionPolicy{AllowFailed: true})
+	if err != nil || !ok || !binary.Binary || !bytes.Equal(binary.Bytes, []byte{0x00, 0xff}) {
+		t.Fatalf("binary=%+v ok=%v err=%v", binary, ok, err)
 	}
 }

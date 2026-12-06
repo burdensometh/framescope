@@ -23,7 +23,7 @@ func Aggregate(branches []BranchFinal) Final {
 	sort.SliceStable(copyBranches, func(i, j int) bool { return copyBranches[i].Branch < copyBranches[j].Branch })
 	succeeded := 0
 	failed := 0
-	trailerInputs := make([]metadata.SourceBag, 0, len(copyBranches))
+	trailerInputs := make([]metadata.MergeSource, 0, len(copyBranches))
 	details := make(map[string]string)
 	for _, branch := range copyBranches {
 		if branch.Final.Status.Success() {
@@ -32,13 +32,15 @@ func Aggregate(branches []BranchFinal) Final {
 			failed++
 			details[branch.Branch] = branch.Final.Status.Error()
 		}
-		trailerInputs = append(trailerInputs, metadata.SourceBag{Source: branch.Branch, Bag: branch.Final.Trailer})
+		trailerInputs = append(trailerInputs, metadata.MergeSource{Source: branch.Branch, Bag: branch.Final.Trailer, Status: branch.Final.Status})
 	}
-	merged := metadata.MergeStable(trailerInputs)
+	// Failed branches still contribute their trailers, matching the legacy
+	// all-values merge, while the audit trail records which sources failed.
+	merged := metadata.MergeSources(trailerInputs, metadata.MergePolicy{})
 	b := metadata.NewBuilder(256 << 10)
 	for _, key := range merged.Keys() {
 		for _, value := range merged.Values[key] {
-			_ = b.Add(key, value.Value.Bytes)
+			_ = b.AddValue(key, value.Value)
 		}
 	}
 	status := protocol.OK()
@@ -48,5 +50,5 @@ func Aggregate(branches []BranchFinal) Final {
 		status = copyBranches[0].Final.Status.Clone()
 		status.Details = details
 	}
-	return Final{Status: status, Trailer: b.Seal(), Cause: CauseRemote}
+	return Final{Status: status, Trailer: b.Seal(), TrailerSources: merged.Sources, Cause: CauseRemote}
 }

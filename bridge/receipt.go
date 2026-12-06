@@ -59,7 +59,7 @@ func Aggregate(receipts []Receipt) Result {
 		return ordered[i].Branch < ordered[j].Branch
 	})
 	result := Result{Receipts: ordered, Values: make(map[string][]byte)}
-	var headers, trailers []metadata.SourceBag
+	var headers, trailers []metadata.MergeSource
 	successes := 0
 	failures := 0
 	details := make(map[string]string)
@@ -68,8 +68,8 @@ func Aggregate(receipts []Receipt) Result {
 		if receipt.Attempt > 0 {
 			source += "#" + attemptString(receipt.Attempt)
 		}
-		headers = append(headers, metadata.SourceBag{Source: source, Bag: receipt.Header})
-		trailers = append(trailers, metadata.SourceBag{Source: source, Bag: receipt.Trailer})
+		headers = append(headers, metadata.MergeSource{Source: source, Bag: receipt.Header, Status: receipt.Status})
+		trailers = append(trailers, metadata.MergeSource{Source: source, Bag: receipt.Trailer, Status: receipt.Status})
 		if receipt.Success() {
 			successes++
 			result.Values[receipt.Branch] = append([]byte(nil), receipt.Value...)
@@ -78,8 +78,8 @@ func Aggregate(receipts []Receipt) Result {
 			details[source] = receipt.Status.Error()
 		}
 	}
-	result.Header = metadata.MergeStable(headers)
-	result.Trailer = metadata.MergeStable(trailers)
+	result.Header = metadata.MergeSources(headers, metadata.MergePolicy{})
+	result.Trailer = metadata.MergeSources(trailers, metadata.MergePolicy{})
 	switch {
 	case failures == 0:
 		result.Status = protocol.OK()

@@ -47,10 +47,26 @@ type Final struct {
 	Cause     Cause
 	Committed time.Time
 	Sequence  uint64
+	// TrailerSources is the audit trail of the merge that produced Trailer.
+	// It records which downstream branch supplied each trailer value and
+	// whether that branch failed, so a partial merge remains attributable.
+	TrailerSources []metadata.SourceAudit
 }
 
 func (f Final) Clone() Final {
-	return Final{Status: f.Status.Clone(), Trailer: cloneBag(f.Trailer), Cause: f.Cause, Committed: f.Committed, Sequence: f.Sequence}
+	return Final{Status: f.Status.Clone(), Trailer: cloneBag(f.Trailer), Cause: f.Cause, Committed: f.Committed, Sequence: f.Sequence, TrailerSources: cloneAudit(f.TrailerSources)}
+}
+
+func cloneAudit(in []metadata.SourceAudit) []metadata.SourceAudit {
+	if in == nil {
+		return nil
+	}
+	out := make([]metadata.SourceAudit, len(in))
+	for i := range in {
+		out[i] = in[i]
+		out[i].Status = in[i].Status.Clone()
+	}
+	return out
 }
 
 func cloneBag(in metadata.Bag) metadata.Bag {

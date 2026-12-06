@@ -26,6 +26,13 @@ The observable contract is:
 * fan-out results retain successful values, metadata provenance and failure
   receipts independently.
 
+`metadata.MergeStable` remains the outcome-agnostic compatibility entry point.
+`metadata.MergeSources` and `metadata.MergeWithPolicy` add source-aware merging:
+a stable trust order, per-source success/failure audit (including sources that
+contributed no values), and `Merged.Select`/`Merged.Resolve` for caller-selected
+single values with explicit conflict handling. Binary values are copied verbatim;
+failed sources stay visible for audit but are not selected unless opted in.
+
 `observe.LegacyV1Encoder` is the authoritative producer of the committed v1
 sample in `testdata/v1-events.jsonl`. Benchmarks use slow reference mergers as
 correctness oracles.
