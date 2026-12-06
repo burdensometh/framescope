@@ -12,6 +12,21 @@ const (
 	CodeUnavailable
 	CodeInternal
 	CodePartial
+	// CodeContractUnmet means a fan-out aggregation contract (for example
+	// "at least two successes and the primary branch must succeed") was
+	// evaluated against the complete receipt set and failed. It is a hard
+	// failure: a partial factual mix must never be reported as CodePartial
+	// once the caller asked for a threshold contract.
+	CodeContractUnmet
+)
+
+// Semantic aliases for CodeContractUnmet, kept for callers that prefer the
+// gRPC-style or threshold vocabulary. They share the same numeric value.
+const (
+	CodeFailedPrecondition = CodeContractUnmet
+	CodeThresholdNotMet    = CodeContractUnmet
+	CodeQuorumNotMet       = CodeContractUnmet
+	CodePolicyViolation    = CodeContractUnmet
 )
 
 func (c Code) String() string {
@@ -30,6 +45,8 @@ func (c Code) String() string {
 		return "INTERNAL"
 	case CodePartial:
 		return "PARTIAL"
+	case CodeContractUnmet:
+		return "CONTRACT_UNMET"
 	default:
 		return "UNKNOWN"
 	}

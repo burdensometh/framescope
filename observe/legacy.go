@@ -72,7 +72,7 @@ func DecodeLegacyV1(r io.Reader) ([]Event, error) {
 }
 
 func parseCode(text string) protocol.Code {
-	for _, code := range []protocol.Code{protocol.CodeOK, protocol.CodeCanceled, protocol.CodeDeadlineExceeded, protocol.CodeInvalidArgument, protocol.CodeUnavailable, protocol.CodeInternal, protocol.CodePartial} {
+	for _, code := range []protocol.Code{protocol.CodeOK, protocol.CodeCanceled, protocol.CodeDeadlineExceeded, protocol.CodeInvalidArgument, protocol.CodeUnavailable, protocol.CodeInternal, protocol.CodePartial, protocol.CodeContractUnmet} {
 		if code.String() == text {
 			return code
 		}

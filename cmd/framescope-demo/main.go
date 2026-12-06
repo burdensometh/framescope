@@ -68,16 +68,64 @@ func halfCloseFlow() output {
 
 func fanoutFlow() output {
 	now := time.Now()
+	failing := map[string]string{
+		"slow":         "downstream unavailable",
+		"laggard":      "late failure",
+		"replica-down": "replica unavailable",
+	}
 	invoker := bridge.InvokerFunc(func(_ context.Context, request bridge.Request, _ deadline.Budget) bridge.Receipt {
 		status := protocol.OK()
-		if request.Branch == "slow" {
-			status = protocol.ErrorStatus(protocol.CodeUnavailable, "downstream unavailable")
+		if message, failed := failing[request.Branch]; failed {
+			status = protocol.ErrorStatus(protocol.CodeUnavailable, message)
 		}
 		return bridge.Receipt{Branch: request.Branch, Attempt: request.Attempt, Started: now, Finished: now, Value: request.Payload, Header: metadata.Empty(), Trailer: metadata.Empty(), Status: status, Committed: status.Success()}
 	})
 	fanout := bridge.NewFanout(deadline.RealClock{}, deadline.Budget{Deadline: now.Add(time.Minute), StartBy: now.Add(time.Minute)}, time.Second, invoker)
-	result := fanout.RunAll([]bridge.Request{{Branch: "fast", Payload: []byte("value")}, {Branch: "slow", Payload: []byte("ignored")}})
-	return output{Flow: "partial-receipt-merge", Result: map[string]any{"status": result.Status.Code.String(), "successful_value": string(result.Values["fast"]), "receipts": len(result.Receipts), "failures": result.Status.Details}}
+	plain := fanout.RunAll([]bridge.Request{{Branch: "fast", Payload: []byte("value")}, {Branch: "slow", Payload: []byte("ignored")}})
+
+	// Call contract: at least two successes AND the designated primary
+	// branch must succeed. The third branch fails late but its receipt and
+	// the successful values are all retained.
+	contract := bridge.QuorumWithPrimary(2, "primary")
+	met := fanout.RunAllWithPolicy([]bridge.Request{
+		{Branch: "primary", Payload: []byte("primary-value")},
+		{Branch: "replica-ok", Payload: []byte("replica-value")},
+		{Branch: "laggard", Payload: []byte("discarded?")},
+	}, contract)
+	// Same contract, but only the primary succeeds: the threshold is missed,
+	// so the outward status is CONTRACT_UNMET, never PARTIAL.
+	unmet := fanout.RunAllWithPolicy([]bridge.Request{
+		{Branch: "primary", Payload: []byte("primary-only")},
+		{Branch: "replica-down", Payload: []byte("")},
+		{Branch: "laggard", Payload: []byte("")},
+	}, contract)
+
+	return output{Flow: "partial-receipt-merge", Result: map[string]any{
+		// Backward-compatible plain three-way aggregation view.
+		"status":           plain.Status.Code.String(),
+		"successful_value": string(plain.Values["fast"]),
+		"receipts":         len(plain.Receipts),
+		"failures":         plain.Status.Details,
+		// Composable aggregation contracts on the same fan-out kernel.
+		"contract_met": map[string]any{
+			"status":         met.Status.Code.String(),
+			"contract_met":   met.ContractMet(),
+			"factual_status": met.Factual.Code.String(),
+			"primary_value":  string(met.Values["primary"]),
+			"replica_value":  string(met.Values["replica-ok"]),
+			"receipts":       len(met.Receipts),
+			"unmet_clauses":  len(met.Contract.Decision.Unmet()),
+		},
+		"contract_unmet": map[string]any{
+			"status":          unmet.Status.Code.String(),
+			"contract_met":    unmet.ContractMet(),
+			"factual_status":  unmet.Factual.Code.String(),
+			"primary_value":   string(unmet.Values["primary"]),
+			"receipts":        len(unmet.Receipts),
+			"contract_reason": unmet.Status.Details["contract"],
+			"failure_details": unmet.Status.Details,
+		},
+	}}
 }
 
 func must(err error) {

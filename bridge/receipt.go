@@ -45,7 +45,31 @@ type Result struct {
 	Header   metadata.Merged
 	Trailer  metadata.Merged
 	Status   protocol.Status
+	// Factual is the plain three-way aggregation of the receipts alone:
+	// OK when every receipt succeeded, PARTIAL for a mixed set, otherwise
+	// the representative fan-out failure. Aggregate always populates it.
+	// When a Policy is applied through AggregateWith/RunAllWithPolicy,
+	// Status becomes the contract verdict while Factual preserves the
+	// raw mix so a threshold failure can never erase the partial facts.
+	Factual protocol.Status
+	// Contract is the verdict of the aggregation policy applied to the
+	// complete receipt set. It is nil for plain Aggregate/RunAll.
+	Contract *ContractVerdict
 }
+
+// ContractVerdict is the evaluated outcome of a composable aggregation Policy.
+type ContractVerdict struct {
+	// Name identifies the root policy (for example "all-of").
+	Name string
+	// Met reports whether every clause of the contract held.
+	Met bool
+	// Decision is the full, stable decision tree including child clauses.
+	Decision Decision
+}
+
+// Met reports whether the result satisfied its aggregation contract. A
+// result without a policy has no contract and reports false.
+func (r Result) ContractMet() bool { return r.Contract != nil && r.Contract.Met }
 
 func Aggregate(receipts []Receipt) Result {
 	ordered := make([]Receipt, len(receipts))
@@ -81,6 +105,11 @@ func Aggregate(receipts []Receipt) Result {
 	result.Header = metadata.MergeStable(headers)
 	result.Trailer = metadata.MergeStable(trailers)
 	switch {
+	case len(ordered) == 0:
+		// An empty fan-out has no facts to aggregate. Treat it as an
+		// invalid call rather than vacuous all-success so callers never
+		// mistake "no branches submitted" for a completed fan-out.
+		result.Status = protocol.ErrorStatus(protocol.CodeInvalidArgument, "fan-out: no branches")
 	case failures == 0:
 		result.Status = protocol.OK()
 	case successes > 0:
@@ -88,6 +117,7 @@ func Aggregate(receipts []Receipt) Result {
 	default:
 		result.Status = protocol.Status{Code: protocol.CodeUnavailable, Message: "fan-out failed", Details: details}
 	}
+	result.Factual = result.Status.Clone()
 	return result
 }
 
