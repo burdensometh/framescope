@@ -38,25 +38,27 @@ type Event struct {
 }
 
 type Call struct {
-	mu          sync.Mutex
-	id          protocol.CallID
-	parent      protocol.CallID
-	state       State
-	clock       deadline.Clock
-	budget      deadline.Budget
-	controller  *deadline.Controller
-	final       *completion.Arbiter
-	headerBuild *metadata.Builder
-	header      metadata.Bag
-	headerSet   bool
-	headerReady chan struct{}
-	inbound     [][]byte
-	recvWake    chan struct{}
-	peer        *Call
-	sequence    uint64
-	events      []Event
-	tree        *Tree
-	node        *Node
+	mu             sync.Mutex
+	id             protocol.CallID
+	parent         protocol.CallID
+	state          State
+	clock          deadline.Clock
+	budget         deadline.Budget
+	controller     *deadline.Controller
+	final          *completion.Arbiter
+	headerBuild    *metadata.Builder
+	ownHeader      metadata.Bag
+	ownSealed      bool
+	rcvHeader      metadata.Bag
+	headerResolved bool
+	headerReady    chan struct{}
+	inbound        [][]byte
+	recvWake       chan struct{}
+	peer           *Call
+	sequence       uint64
+	events         []Event
+	tree           *Tree
+	node           *Node
 }
 
 type Options struct {
@@ -122,46 +124,82 @@ func (c *Call) State() State {
 
 func (c *Call) AddHeader(key string, value []byte) error {
 	c.mu.Lock()
-	if c.headerSet || c.state == StateFinal {
-		c.mu.Unlock()
+	defer c.mu.Unlock()
+	if c.ownSealed || c.state == StateFinal {
 		return metadata.ErrSealed
 	}
-	c.mu.Unlock()
 	return c.headerBuild.Add(key, value)
 }
 
+// SealHeader seals the header this call sends to its peer. Sealing is
+// idempotent; once sealed, further AddHeader calls are rejected and the exact
+// same immutable Bag is what the peer observes.
 func (c *Call) SealHeader() metadata.Bag {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.sealHeaderLocked()
-}
-
-func (c *Call) sealHeaderLocked() metadata.Bag {
-	if !c.headerSet {
-		c.header = c.headerBuild.Seal()
-		c.headerSet = true
-		close(c.headerReady)
-		c.recordLocked(EventHeader, c.header.Size())
+	own := c.sealOwnHeaderLocked()
+	peer := c.peer
+	c.mu.Unlock()
+	if peer != nil {
+		peer.acceptHeader(own)
 	}
-	return c.header
+	return own
 }
 
+func (c *Call) sealOwnHeaderLocked() metadata.Bag {
+	if !c.ownSealed {
+		c.ownHeader = c.headerBuild.Seal()
+		c.ownSealed = true
+		c.recordLocked(EventHeader, c.ownHeader.Size())
+	}
+	return c.ownHeader
+}
+
+// acceptHeaderLocked records the peer's outbound header. The first header
+// wins: a later one can never be appended to or replace the sealed view, and a
+// header arriving after this call finalized does not resurrect the wait.
+func (c *Call) acceptHeaderLocked(header metadata.Bag) {
+	if c.headerResolved {
+		return
+	}
+	c.rcvHeader = header
+	c.headerResolved = true
+	close(c.headerReady)
+}
+
+func (c *Call) acceptHeader(header metadata.Bag) {
+	c.mu.Lock()
+	c.acceptHeaderLocked(header)
+	c.mu.Unlock()
+}
+
+// resolveHeaderForFinalLocked guarantees Header never waits forever when a
+// final is committed before (or without) any response header: the settled view
+// is empty and the wait is released atomically with the final.
+func (c *Call) resolveHeaderForFinalLocked() {
+	if c.headerResolved {
+		return
+	}
+	c.rcvHeader = metadata.Empty()
+	c.headerResolved = true
+	close(c.headerReady)
+}
+
+// Header returns the header delivered by the peer. It blocks only while the
+// call is still open and no header has arrived; a committed final always
+// releases the wait with whatever view was settled at that point.
 func (c *Call) Header() metadata.Bag {
 	c.mu.Lock()
-	ready := c.headerReady
-	if c.headerSet {
-		header := c.header
+	for {
+		if c.headerResolved {
+			header := c.rcvHeader
+			c.mu.Unlock()
+			return header
+		}
+		ready := c.headerReady
 		c.mu.Unlock()
-		return header
+		<-ready
+		c.mu.Lock()
 	}
-	c.mu.Unlock()
-	select {
-	case <-ready:
-	case <-c.final.Done():
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.sealHeaderLocked()
 }
 
 func (c *Call) Send(payload []byte) error {
@@ -177,11 +215,16 @@ func (c *Call) Send(payload []byte) error {
 		c.mu.Unlock()
 		return ErrHalfClosed
 	}
+	// The sender's header is sealed and handed to the peer before the first
+	// response message, so the peer can never observe an empty header while a
+	// message is already queued.
+	own := c.sealOwnHeaderLocked()
 	peer := c.peer
 	c.mu.Unlock()
 	if peer == nil {
 		return ErrNoPeer
 	}
+	peer.acceptHeader(own)
 	return peer.acceptMessage(payload)
 }
 
@@ -194,7 +237,6 @@ func (c *Call) acceptMessage(payload []byte) error {
 	if c.state == StateRemoteHalfClosed || c.state == StateBothHalfClosed {
 		return ErrRemoteClosed
 	}
-	c.sealHeaderLocked()
 	c.inbound = append(c.inbound, append([]byte(nil), payload...))
 	c.recordLocked(EventMessage, len(payload))
 	c.signalRecvLocked()
@@ -272,23 +314,30 @@ func (c *Call) CancelFromParent(status protocol.Status) {
 }
 
 func (c *Call) commit(status protocol.Status, trailer metadata.Bag, cause completion.Cause) (completion.Final, bool, error) {
+	// Seal and deliver this call's outbound header before the final becomes
+	// visible on the peer, so the peer observes the same immutable view.
 	c.mu.Lock()
-	c.sealHeaderLocked()
+	own := c.sealOwnHeaderLocked()
+	peer := c.peer
 	c.mu.Unlock()
+	if peer != nil {
+		peer.acceptHeader(own)
+	}
 	final, won, err := c.final.TryCommit(status, trailer, cause, c.clock.Now())
 	if err != nil || !won {
 		return final, won, err
 	}
 	c.mu.Lock()
 	c.state = StateFinal
+	c.resolveHeaderForFinalLocked()
 	c.recordLocked(EventFinal, trailer.Size())
 	c.signalRecvLocked()
 	c.mu.Unlock()
 	if c.controller != nil {
 		c.controller.Stop()
 	}
-	if c.peer != nil && cause == completion.CauseRemote {
-		c.peer.acceptPeerFinal(final)
+	if peer != nil && cause == completion.CauseRemote {
+		peer.acceptPeerFinal(final)
 	}
 	return final, true, nil
 }
