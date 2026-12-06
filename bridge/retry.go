@@ -41,7 +41,11 @@ func (r RetryingInvoker) Invoke(ctx context.Context, request Request, budget dea
 	for i := 1; i <= policy.MaxAttempts; i++ {
 		request.Attempt = protocol.Attempt(i)
 		if budget.Expired(clock.Now()) {
-			return Receipt{Branch: request.Branch, Attempt: request.Attempt, Status: protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "retry budget exhausted")}
+			receipt := Receipt{Branch: request.Branch, Attempt: request.Attempt, Status: protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "retry budget exhausted")}
+			if chain, ok := protocol.CauseReceiptFromContext(ctx); ok {
+				return receipt.WithCause(chain.AtHop(protocol.CallID(request.Branch), protocol.CauseDeadline, receipt.Status.Message))
+			}
+			return receipt.WithCause(protocol.NewCauseReceipt(protocol.CallID(request.Branch), protocol.CauseDeadline, receipt.Status.Message))
 		}
 		last = r.Base.Invoke(ctx, request, budget)
 		if last.Success() || !policy.Retryable(last.Status) {
@@ -58,7 +62,11 @@ func (r RetryingInvoker) Invoke(ctx context.Context, request Request, budget dea
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return Receipt{Branch: request.Branch, Attempt: request.Attempt, Status: protocol.ErrorStatus(protocol.CodeCanceled, ctx.Err().Error())}
+			receipt := Receipt{Branch: request.Branch, Attempt: request.Attempt, Status: protocol.ErrorStatus(protocol.CodeCanceled, ctx.Err().Error())}
+			if chain, ok := protocol.CauseReceiptFromContext(ctx); ok {
+				return receipt.WithCause(chain.AtHop(protocol.CallID(request.Branch), protocol.CauseParentCancel, ctx.Err().Error()))
+			}
+			return receipt
 		case <-timer.C():
 		}
 	}

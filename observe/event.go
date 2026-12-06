@@ -33,16 +33,29 @@ type Event struct {
 	Status   protocol.Status   `json:"status,omitempty"`
 	Labels   map[string]string `json:"labels,omitempty"`
 	Bytes    int               `json:"bytes,omitempty"`
+	// Cause is the causal-chain identifier shared with the winning final and
+	// with any bridge failure branch produced from the same receipt. It is
+	// opaque to observers and carries no policy-controlled metadata.
+	Cause protocol.CauseID `json:"cause,omitempty"`
+	// Root names the originating reason, so an observer can tell a local
+	// cancel from an ancestor cancel even when Cause alone is not resolvable.
+	Root protocol.CauseKind `json:"root,omitempty"`
 }
 
 func (e Event) Clone() Event {
 	out := e
 	out.Status = e.Status.Clone()
-	if e.Labels != nil {
-		out.Labels = make(map[string]string, len(e.Labels))
-		for key, value := range e.Labels {
-			out.Labels[key] = value
-		}
+	out.Labels = cloneLabels(e.Labels)
+	return out
+}
+
+func cloneLabels(labels map[string]string) map[string]string {
+	if labels == nil {
+		return nil
+	}
+	out := make(map[string]string, len(labels))
+	for key, value := range labels {
+		out[key] = value
 	}
 	return out
 }

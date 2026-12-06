@@ -14,44 +14,34 @@ var (
 	ErrInvalidFinal = errors.New("completion: invalid final status")
 )
 
-type Cause uint8
+// Cause is the immediate-reason enumeration. It lives in protocol so frames,
+// receipts, final statuses and observe events share one vocabulary.
+type Cause = protocol.CauseKind
 
 const (
-	CauseRemote Cause = iota + 1
-	CauseLocalCancel
-	CauseParentCancel
-	CauseDeadline
-	CauseTransport
+	CauseRemote       = protocol.CauseRemote
+	CauseLocalCancel  = protocol.CauseLocalCancel
+	CauseParentCancel = protocol.CauseParentCancel
+	CauseDeadline     = protocol.CauseDeadline
+	CauseTransport    = protocol.CauseTransport
 )
-
-func (c Cause) String() string {
-	switch c {
-	case CauseRemote:
-		return "remote"
-	case CauseLocalCancel:
-		return "local-cancel"
-	case CauseParentCancel:
-		return "parent-cancel"
-	case CauseDeadline:
-		return "deadline"
-	case CauseTransport:
-		return "transport"
-	default:
-		return "unknown"
-	}
-}
 
 type Final struct {
 	Status    protocol.Status
 	Trailer   metadata.Bag
 	Cause     Cause
+	Receipt   protocol.CauseReceipt
 	Committed time.Time
 	Sequence  uint64
 }
 
 func (f Final) Clone() Final {
-	return Final{Status: f.Status.Clone(), Trailer: cloneBag(f.Trailer), Cause: f.Cause, Committed: f.Committed, Sequence: f.Sequence}
+	return Final{Status: f.Status.Clone(), Trailer: cloneBag(f.Trailer), Cause: f.Cause, Receipt: f.Receipt, Committed: f.Committed, Sequence: f.Sequence}
 }
+
+// CauseID returns the causal-chain identifier, or "" for finals that were not
+// produced through a receipt (for example a plain remote success).
+func (f Final) CauseID() protocol.CauseID { return f.Receipt.ID }
 
 func cloneBag(in metadata.Bag) metadata.Bag {
 	b := metadata.NewBuilder(in.Size() + 1)
@@ -80,8 +70,19 @@ func NewArbiter() *Arbiter {
 func (a *Arbiter) Done() <-chan struct{} { return a.done }
 
 func (a *Arbiter) TryCommit(status protocol.Status, trailer metadata.Bag, cause Cause, at time.Time) (Final, bool, error) {
+	return a.TryCommitReceipt(status, trailer, cause, protocol.CauseReceipt{}, at)
+}
+
+// TryCommitReceipt is TryCommit with an explicit causal receipt. The first
+// valid final still wins; the receipt describes the winning branch only.
+func (a *Arbiter) TryCommitReceipt(status protocol.Status, trailer metadata.Bag, cause Cause, receipt protocol.CauseReceipt, at time.Time) (Final, bool, error) {
 	if status.IsZero() {
 		return Final{}, false, ErrInvalidFinal
+	}
+	if receipt.ID != "" {
+		if err := receipt.Validate(); err != nil {
+			return Final{}, false, err
+		}
 	}
 	a.mu.Lock()
 	if a.set {
@@ -90,7 +91,7 @@ func (a *Arbiter) TryCommit(status protocol.Status, trailer metadata.Bag, cause 
 		return final, false, nil
 	}
 	a.nextSeq++
-	final := Final{Status: status.Clone(), Trailer: cloneBag(trailer), Cause: cause, Committed: at, Sequence: a.nextSeq}
+	final := Final{Status: status.Clone(), Trailer: cloneBag(trailer), Cause: cause, Receipt: receipt, Committed: at, Sequence: a.nextSeq}
 	a.final = final
 	a.set = true
 	watchers := make([]func(Final), 0, len(a.watchers))

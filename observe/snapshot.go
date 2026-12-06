@@ -15,7 +15,11 @@ type CallSnapshot struct {
 	Messages     int             `json:"messages"`
 	Final        protocol.Status `json:"final,omitempty"`
 	FinalCause   string          `json:"final_cause,omitempty"`
-	LastSequence uint64          `json:"last_sequence"`
+	// CauseID and RootCause let a snapshot join the winning final to the
+	// failed branch receipts and log events of the same chain.
+	CauseID      protocol.CauseID   `json:"cause_id,omitempty"`
+	RootCause    protocol.CauseKind `json:"root_cause,omitempty"`
+	LastSequence uint64             `json:"last_sequence"`
 }
 
 func BuildSnapshot(events []Event) map[protocol.CallID]CallSnapshot {
@@ -48,6 +52,11 @@ func BuildSnapshot(events []Event) map[protocol.CallID]CallSnapshot {
 		case KindFinal:
 			snap.Final = event.Status.Clone()
 			snap.FinalCause = event.Labels["cause"]
+			if snap.FinalCause == "" && event.Root.Valid() {
+				snap.FinalCause = event.Root.String()
+			}
+			snap.CauseID = event.Cause
+			snap.RootCause = event.Root
 		}
 		out[event.Call] = snap
 	}

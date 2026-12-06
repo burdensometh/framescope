@@ -35,6 +35,9 @@ type Event struct {
 	Sequence uint64
 	At       time.Time
 	Size     int
+	// Cause is the causal-chain identifier for cancellation, deadline and
+	// transport finals. It is empty for successful or plain remote finals.
+	Cause protocol.CauseID
 }
 
 type Call struct {
@@ -90,7 +93,8 @@ func New(options Options) (*Call, error) {
 	}
 	if options.Budget.HasDeadline() {
 		c.controller = deadline.NewController(options.Clock, options.Budget, func(time.Time) {
-			c.commit(protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "deadline exceeded"), metadata.Empty(), completion.CauseDeadline)
+			receipt := protocol.NewCauseReceipt(c.ID(), protocol.CauseDeadline, "deadline exceeded")
+			c.commitWithReceipt(protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "deadline exceeded"), metadata.Empty(), completion.CauseDeadline, receipt)
 		})
 	}
 	return c, nil
@@ -258,30 +262,103 @@ func (c *Call) Complete(status protocol.Status, trailer metadata.Bag) (completio
 	return c.commit(status, trailer, completion.CauseRemote)
 }
 
+// Cancel starts a cancellation chain. The winning final records the direct
+// reason (local-cancel) and the root cause; descendants receive copies with
+// the same CauseID and preserved Root, but their Direct becomes parent-cancel.
 func (c *Call) Cancel(message string) {
-	_, _, _ = c.commit(protocol.ErrorStatus(protocol.CodeCanceled, message), metadata.Empty(), completion.CauseLocalCancel)
-	if c.tree != nil {
-		for _, child := range c.tree.Descendants(c.id) {
-			child.CancelFromParent(protocol.ErrorStatus(protocol.CodeCanceled, "ancestor canceled"))
+	receipt := protocol.NewCauseReceipt(c.id, protocol.CauseLocalCancel, message)
+	status := protocol.ErrorStatus(protocol.CodeCanceled, protocol.BoundCauseDetail(message))
+	final, _, _ := c.commitWithReceipt(status, metadata.Empty(), completion.CauseLocalCancel, receipt)
+	// Propagate the chain that actually won the arbiter. If a deadline or
+	// remote final committed first, descendants must cite that root, not the
+	// cancel that lost the race.
+	c.propagateCancel(final.Receipt)
+}
+
+// CancelWithReceipt cancels this call with an upstream receipt, typically one
+// parsed from a wire cancel frame. The receipt's ID is adopted so the whole
+// chain shares one identifier; at this hop the direct reason is that an
+// ancestor canceled, while Root and Origin stay those of the upstream chain.
+func (c *Call) CancelWithReceipt(receipt protocol.CauseReceipt, message string) {
+	receipt = normalizeInboundReceipt(receipt, c.id, message).AtHop(c.id, protocol.CauseParentCancel, message)
+	status := receipt.CancelStatus(message)
+	final, _, _ := c.commitWithReceipt(status, metadata.Empty(), completion.CauseParentCancel, receipt)
+	c.propagateCancel(final.Receipt)
+}
+
+func (c *Call) propagateCancel(origin protocol.CauseReceipt) {
+	if c.tree == nil {
+		return
+	}
+	state := origin.Normalize()
+	if state.ID == "" {
+		return
+	}
+	hops := c.tree.Descendants(c.id)
+	for _, descendant := range hops {
+		receipt := protocol.CauseReceipt{
+			ID:     state.ID,
+			Direct: protocol.CauseParentCancel,
+			Root:   state.Root,
+			Origin: state.Origin,
+			Hop:    descendant.id,
+			Detail: "ancestor canceled",
 		}
+		descendant.CancelFromParentReceipt(receipt, "ancestor canceled")
 	}
 }
 
+// CancelFromParent preserves the historical API. It synthesizes a receipt so
+// the final still carries a causal identifier; use CancelFromParentReceipt to
+// join an existing chain.
 func (c *Call) CancelFromParent(status protocol.Status) {
-	_, _, _ = c.commit(status, metadata.Empty(), completion.CauseParentCancel)
+	receipt := protocol.NewCauseReceipt(c.id, protocol.CauseParentCancel, status.Message)
+	c.CancelFromParentReceipt(receipt, status.Message)
+}
+
+// CancelFromParentReceipt records cancellation caused by an ancestor. Origin
+// and Root are copied unchanged from the upstream receipt; only Hop and
+// Direct are local, so depth does not change the receipt size.
+func (c *Call) CancelFromParentReceipt(receipt protocol.CauseReceipt, message string) {
+	receipt = normalizeInboundReceipt(receipt, c.id, message).AtHop(c.id, protocol.CauseParentCancel, message)
+	_, _, _ = c.commitWithReceipt(receipt.CancelStatus(message), metadata.Empty(), completion.CauseParentCancel, receipt)
+}
+
+// normalizeInboundReceipt guarantees a valid chain ID even when a peer sent a
+// malformed or empty receipt. The synthesized fallback is rooted at this hop,
+// so the final still records that an ancestor (as far as this hop knows)
+// canceled it.
+func normalizeInboundReceipt(receipt protocol.CauseReceipt, hop protocol.CallID, detail string) protocol.CauseReceipt {
+	normalized := receipt.Normalize()
+	if normalized.ID == "" {
+		normalized = protocol.NewCauseReceipt(hop, protocol.CauseParentCancel, detail)
+	}
+	return normalized
 }
 
 func (c *Call) commit(status protocol.Status, trailer metadata.Bag, cause completion.Cause) (completion.Final, bool, error) {
+	return c.commitWithReceipt(status, trailer, cause, protocol.CauseReceipt{})
+}
+
+func (c *Call) commitWithReceipt(status protocol.Status, trailer metadata.Bag, cause completion.Cause, receipt protocol.CauseReceipt) (completion.Final, bool, error) {
 	c.mu.Lock()
 	c.sealHeaderLocked()
 	c.mu.Unlock()
-	final, won, err := c.final.TryCommit(status, trailer, cause, c.clock.Now())
+	// A receipt-less final (plain remote success) still needs an identifier so
+	// observe events and branches can cite it; the record keeps Root empty
+	// because there is no failure cause to propagate.
+	if receipt.ID == "" && cause == completion.CauseRemote {
+		receipt = protocol.NewCauseReceipt(c.id, protocol.CauseRemote, "")
+	} else if receipt.ID != "" {
+		receipt = receipt.Normalize()
+	}
+	final, won, err := c.final.TryCommitReceipt(status, trailer, cause, receipt, c.clock.Now())
 	if err != nil || !won {
 		return final, won, err
 	}
 	c.mu.Lock()
 	c.state = StateFinal
-	c.recordLocked(EventFinal, trailer.Size())
+	c.events = append(c.events, Event{Kind: EventFinal, Sequence: c.nextSequenceLocked(), At: c.clock.Now(), Size: trailer.Size(), Cause: final.Receipt.ID})
 	c.signalRecvLocked()
 	c.mu.Unlock()
 	if c.controller != nil {
@@ -294,7 +371,22 @@ func (c *Call) commit(status protocol.Status, trailer metadata.Bag, cause comple
 }
 
 func (c *Call) acceptPeerFinal(final completion.Final) {
-	_, _, _ = c.commit(final.Status, final.Trailer, completion.CauseRemote)
+	receipt := final.Receipt
+	if receipt.ID != "" {
+		// The peer becomes a new hop on the same chain: Root and Origin stay
+		// fixed, only Direct and Hop are local to this call.
+		receipt = receipt.AtHop(c.id, protocol.CauseRemote, receipt.Detail)
+	}
+	_, _, _ = c.commitWithReceipt(final.Status, final.Trailer, completion.CauseRemote, receipt)
+}
+
+// Receipt returns the causal receipt of the committed final, if any.
+func (c *Call) Receipt() (protocol.CauseReceipt, bool) {
+	final, ok := c.final.Snapshot()
+	if !ok || final.Receipt.ID == "" {
+		return protocol.CauseReceipt{}, false
+	}
+	return final.Receipt, true
 }
 
 func (c *Call) Wait() completion.Final { return c.final.Wait() }
@@ -308,8 +400,12 @@ func (c *Call) Events() []Event {
 }
 
 func (c *Call) recordLocked(kind EventKind, size int) {
+	c.events = append(c.events, Event{Kind: kind, Sequence: c.nextSequenceLocked(), At: c.clock.Now(), Size: size})
+}
+
+func (c *Call) nextSequenceLocked() uint64 {
 	c.sequence++
-	c.events = append(c.events, Event{Kind: kind, Sequence: c.sequence, At: c.clock.Now(), Size: size})
+	return c.sequence
 }
 
 func (c *Call) signalRecvLocked() {

@@ -50,3 +50,32 @@ func TestAggregatePreservesPartialSuccess(t *testing.T) {
 		t.Fatalf("aggregate=%#v", got)
 	}
 }
+
+func TestArbiterKeepsWinningReceiptOnly(t *testing.T) {
+	a := NewArbiter()
+	local := protocol.NewCauseReceipt("c", protocol.CauseLocalCancel, "user canceled")
+	_, won, err := a.TryCommitReceipt(protocol.ErrorStatus(protocol.CodeCanceled, "user canceled"), metadata.Empty(), CauseLocalCancel, local, time.Unix(0, 0))
+	if err != nil || !won {
+		t.Fatalf("first commit won=%v err=%v", won, err)
+	}
+	deadline := protocol.NewCauseReceipt("c", protocol.CauseDeadline, "late")
+	if _, won, err := a.TryCommitReceipt(protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "late"), metadata.Empty(), CauseDeadline, deadline, time.Unix(0, 1)); err != nil || won {
+		t.Fatalf("second commit won=%v err=%v", won, err)
+	}
+	final := a.Wait()
+	if final.Receipt.ID != local.ID || final.CauseID() != local.ID {
+		t.Fatalf("winning receipt replaced: %#v", final.Receipt)
+	}
+}
+
+func TestAggregateCarriesRepresentativeCause(t *testing.T) {
+	receipt := protocol.NewCauseReceipt("b", protocol.CauseDeadline, "timed out")
+	branches := []BranchFinal{
+		{Branch: "a", Final: Final{Status: protocol.OK(), Trailer: metadata.Empty()}},
+		{Branch: "b", Final: Final{Status: protocol.ErrorStatus(protocol.CodeDeadlineExceeded, "timed out"), Trailer: metadata.Empty(), Cause: CauseDeadline, Receipt: receipt}},
+	}
+	got := Aggregate(branches)
+	if got.Receipt.ID != receipt.ID || got.Cause != CauseDeadline {
+		t.Fatalf("aggregate lost cause: %#v", got)
+	}
+}

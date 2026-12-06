@@ -2,6 +2,9 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,5 +78,64 @@ func BenchmarkAggregateReceipts(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = Aggregate(receipts)
+	}
+}
+
+func TestStoppedBranchesCiteSameChainAndRejectMetadata(t *testing.T) {
+	now := time.Unix(0, 0)
+	clock := deadline.NewManualClock(now)
+	var mu sync.Mutex
+	seen := map[string]protocol.CauseID{}
+	invoker := InvokerFunc(func(ctx context.Context, request Request, _ deadline.Budget) Receipt {
+		<-ctx.Done()
+		receipt := Receipt{Branch: request.Branch, Attempt: request.Attempt, Header: metadata.Empty(), Trailer: metadata.Empty(), Status: protocol.ErrorStatus(protocol.CodeCanceled, ctx.Err().Error())}
+		if chain, ok := protocol.CauseReceiptFromContext(ctx); ok {
+			mu.Lock()
+			seen[request.Branch] = chain.ID
+			mu.Unlock()
+			receipt = receipt.WithCause(chain)
+		}
+		return receipt
+	})
+	f := NewFanout(clock, deadline.Budget{Deadline: now.Add(time.Hour), StartBy: now.Add(time.Hour)}, 0, invoker)
+	var channels []<-chan Receipt
+	for _, branch := range []string{"a", "b"} {
+		ch, err := f.Start(Request{Branch: branch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		channels = append(channels, ch)
+	}
+	origin := protocol.NewCauseReceipt("upstream", protocol.CauseLocalCancel, "user canceled")
+	f.StopWithCause(origin)
+	for _, ch := range channels {
+		receipt := <-ch
+		if receipt.Cause != origin.ID || receipt.Receipt.Root != protocol.CauseLocalCancel {
+			t.Fatalf("receipt=%#v", receipt.Receipt)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("branches joined chain: %#v", seen)
+	}
+	for branch, id := range seen {
+		if id != origin.ID {
+			t.Fatalf("branch %s id=%q want %q", branch, id, origin.ID)
+		}
+	}
+}
+
+func TestReceiptNeverContainsPolicyControlledMetadata(t *testing.T) {
+	receipt := protocol.NewCauseReceipt("root", protocol.CauseLocalCancel, "user canceled")
+	encoded, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"authorization", "traceparent", "connection", "baggage"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("receipt leaked %q: %s", forbidden, encoded)
+		}
 	}
 }

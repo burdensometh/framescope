@@ -18,6 +18,13 @@ type Receipt struct {
 	Trailer   metadata.Bag
 	Status    protocol.Status
 	Committed bool
+	// Cause is the causal-chain identifier for a failed branch. Successful
+	// branches leave it empty. It matches the winner's Final.Receipt.ID and
+	// the observe log entry for the same cancellation.
+	Cause protocol.CauseID
+	// Receipt is the full structured receipt. It carries only the cause
+	// fields; policy-controlled metadata is never copied into it.
+	Receipt protocol.CauseReceipt
 }
 
 func (r Receipt) Success() bool { return r.Status.Success() }
@@ -28,6 +35,14 @@ func (r Receipt) Clone() Receipt {
 	out.Status = r.Status.Clone()
 	out.Header = cloneBag(r.Header)
 	out.Trailer = cloneBag(r.Trailer)
+	return out
+}
+
+// WithCause attaches a structured receipt to a failed branch.
+func (r Receipt) WithCause(receipt protocol.CauseReceipt) Receipt {
+	out := r.Clone()
+	out.Receipt = receipt.Normalize()
+	out.Cause = out.Receipt.ID
 	return out
 }
 
@@ -45,6 +60,10 @@ type Result struct {
 	Header   metadata.Merged
 	Trailer  metadata.Merged
 	Status   protocol.Status
+	// Cause is the causal-chain identifier for a failed fan-out. When several
+	// branches failed, it names the first failure in stable branch order, so
+	// the same input always yields the same identifier.
+	Cause protocol.CauseID
 }
 
 func Aggregate(receipts []Receipt) Result {
@@ -87,6 +106,14 @@ func Aggregate(receipts []Receipt) Result {
 		result.Status = protocol.Status{Code: protocol.CodePartial, Message: "fan-out partially completed", Details: details}
 	default:
 		result.Status = protocol.Status{Code: protocol.CodeUnavailable, Message: "fan-out failed", Details: details}
+	}
+	if failures > 0 {
+		for _, receipt := range ordered {
+			if !receipt.Success() && receipt.Cause != "" {
+				result.Cause = receipt.Cause
+				break
+			}
+		}
 	}
 	return result
 }

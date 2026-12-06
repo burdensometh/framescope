@@ -22,7 +22,7 @@ type output struct {
 func main() {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false)
-	for _, result := range []output{streamFlow(), deadlineFlow(), halfCloseFlow(), fanoutFlow()} {
+	for _, result := range []output{streamFlow(), deadlineFlow(), halfCloseFlow(), cancelReceiptFlow(), fanoutFlow()} {
 		if err := enc.Encode(result); err != nil {
 			panic(err)
 		}
@@ -52,6 +52,32 @@ func deadlineFlow() output {
 	budget, err := deadline.Compute(now, deadline.Request{Parent: now.Add(8 * time.Second), Timeout: 5 * time.Second, ReturnReserve: time.Second, MinimumWork: time.Second})
 	must(err)
 	return output{Flow: "proxy-deadline-fanout", Result: map[string]any{"source": budget.Source.String(), "deadline_unix": budget.Deadline.Unix(), "start_by_unix": budget.StartBy.Unix(), "reserved_ms": budget.Reserve.Milliseconds()}}
+}
+
+func cancelReceiptFlow() output {
+	tree := call.NewTree()
+	root, err := call.New(call.Options{ID: "root", Tree: tree})
+	must(err)
+	child, err := call.New(call.Options{ID: "child", Parent: "root", Tree: tree})
+	must(err)
+	grand, err := call.New(call.Options{ID: "grand", Parent: "child", Tree: tree})
+	must(err)
+	root.Cancel("user hung up")
+	chain := map[string]any{}
+	for _, c := range []*call.Call{root, child, grand} {
+		receipt, ok := c.Receipt()
+		if !ok {
+			panic("demo: missing cancellation receipt")
+		}
+		chain[string(c.ID())] = map[string]any{
+			"cause_id": string(receipt.ID),
+			"direct":   receipt.Direct.String(),
+			"root":     receipt.Root.String(),
+			"origin":   string(receipt.Origin),
+			"hop":      string(receipt.Hop),
+		}
+	}
+	return output{Flow: "structured-cancel-receipt", Result: map[string]any{"chain": chain}}
 }
 
 func halfCloseFlow() output {

@@ -89,6 +89,7 @@ type Frame struct {
 	Payload   []byte          `json:"payload,omitempty"`
 	Status    Status          `json:"status,omitempty"`
 	Deadline  int64           `json:"deadline_unix_nano,omitempty"`
+	Cause     *CauseReceipt   `json:"cause,omitempty"`
 }
 
 var (
@@ -128,6 +129,14 @@ func (f Frame) Validate() error {
 	}
 	if f.Deadline < 0 {
 		return fmt.Errorf("%w: negative deadline", ErrInvalidFrame)
+	}
+	if f.Cause != nil {
+		if f.Kind != FrameCancel && f.Kind != FrameFinal {
+			return fmt.Errorf("%w: cause outside cancel/final", ErrInvalidFrame)
+		}
+		if err := f.Cause.Validate(); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidFrame, err)
+		}
 	}
 	total := 0
 	for _, e := range f.Metadata {

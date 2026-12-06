@@ -42,11 +42,27 @@ func Aggregate(branches []BranchFinal) Final {
 		}
 	}
 	status := protocol.OK()
+	var cause Cause = CauseRemote
+	var receipt protocol.CauseReceipt
 	if failed > 0 && succeeded > 0 {
 		status = protocol.Status{Code: protocol.CodePartial, Message: fmt.Sprintf("%d succeeded, %d failed", succeeded, failed), Details: details}
+		cause, receipt = RepresentativeCause(copyBranches)
 	} else if failed > 0 {
 		status = copyBranches[0].Final.Status.Clone()
 		status.Details = details
+		cause, receipt = RepresentativeCause(copyBranches)
 	}
-	return Final{Status: status, Trailer: b.Seal(), Cause: CauseRemote}
+	return Final{Status: status, Trailer: b.Seal(), Cause: cause, Receipt: receipt}
+}
+
+// RepresentativeCause picks the first failing branch in stable order (the
+// caller has already sorted branches) and exposes its cause and receipt.
+func RepresentativeCause(branches []BranchFinal) (Cause, protocol.CauseReceipt) {
+	for _, branch := range branches {
+		if branch.Final.Status.Success() {
+			continue
+		}
+		return branch.Final.Cause, branch.Final.Receipt
+	}
+	return CauseRemote, protocol.CauseReceipt{}
 }
